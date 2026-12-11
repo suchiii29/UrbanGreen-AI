@@ -506,10 +506,7 @@ async def analyse_location_endpoint(
             ) from error
 
         except Exception as error:
-            logger.error(
-                "Location analysis failed; error_type=%s",
-                type(error).__name__,
-            )
+            logger.exception("Location analysis failed")
             raise HTTPException(
                 status_code=500,
                 detail="Location analysis failed.",
