@@ -1,12 +1,20 @@
 import argparse
 import asyncio
+import json
+import logging
+import random
 import re
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import quote
+from uuid import uuid4
 
 import httpx
+import rasterio
 
 from backend.cdse_auth import get_access_token
+from backend.timing import timed_stage
 
 
 # ============================================================
@@ -31,6 +39,85 @@ DOWNLOAD_ROOT_URL = (
 )
 
 REQUIRED_BANDS = ("B02", "B03", "B04", "B08")
+BAND_CACHE_MANIFEST = ".urbangreen-band-cache.json"
+BAND_CACHE_SCHEMA_VERSION = 1
+MAX_REQUEST_ATTEMPTS = 2
+MAX_RETRY_AFTER_SECONDS = 30
+RETRYABLE_STATUS_CODES = {429, 502, 503, 504}
+logger = logging.getLogger("urbangreen.download")
+
+
+def _retry_after_seconds(value: str | None) -> float | None:
+    if not value:
+        return None
+
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        pass
+
+    try:
+        retry_at = parsedate_to_datetime(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+    if retry_at.tzinfo is None:
+        retry_at = retry_at.replace(tzinfo=timezone.utc)
+    return max(
+        0.0,
+        (retry_at - datetime.now(timezone.utc)).total_seconds(),
+    )
+
+
+async def _wait_before_retry(
+    error: Exception,
+    attempt: int,
+    operation: str,
+) -> bool:
+    if attempt + 1 >= MAX_REQUEST_ATTEMPTS:
+        return False
+
+    retry_after = None
+    status_code = None
+    if isinstance(error, httpx.HTTPStatusError):
+        status_code = error.response.status_code
+        if status_code not in RETRYABLE_STATUS_CODES:
+            return False
+        retry_after = _retry_after_seconds(
+            error.response.headers.get("Retry-After")
+        )
+        if (
+            retry_after is not None
+            and retry_after > MAX_RETRY_AFTER_SECONDS
+        ):
+            logger.warning(
+                "CDSE retry skipped: operation=%s status=%s "
+                "reason=retry_after_exceeds_wait_limit",
+                operation,
+                status_code,
+            )
+            return False
+    elif not isinstance(
+        error,
+        (httpx.TimeoutException, httpx.NetworkError),
+    ):
+        return False
+
+    base_delay = min(2.0, 0.5 * (2**attempt))
+    delay = random.uniform(base_delay * 0.75, base_delay * 1.25)
+    if retry_after is not None:
+        delay = max(delay, retry_after)
+
+    logger.warning(
+        "CDSE transient request failure; retrying: operation=%s "
+        "attempt=%s status=%s error_type=%s",
+        operation,
+        attempt + 1,
+        status_code,
+        type(error).__name__,
+    )
+    await asyncio.sleep(delay)
+    return True
 
 
 # ============================================================
@@ -67,14 +154,28 @@ async def get_json(
 ) -> dict:
     """Request JSON data from Copernicus."""
 
-    response = await client.get(
-        url,
-        headers=headers,
-    )
-
-    response.raise_for_status()
-
-    return response.json()
+    with timed_stage("satellite_band_acquisition", "odata_json_request"):
+        for attempt in range(MAX_REQUEST_ATTEMPTS):
+            try:
+                response = await client.get(
+                    url,
+                    headers=headers,
+                )
+                response.raise_for_status()
+                return response.json()
+            except (
+                httpx.HTTPStatusError,
+                httpx.TimeoutException,
+                httpx.NetworkError,
+            ) as error:
+                if not await _wait_before_retry(
+                    error,
+                    attempt,
+                    "odata_json_request",
+                ):
+                    raise
+                if isinstance(error, httpx.HTTPStatusError):
+                    await error.response.aclose()
 
 
 async def list_folder(
@@ -163,6 +264,148 @@ def child_nodes_url(
     )
 
 
+def _is_valid_band(path: Path, band: str) -> bool:
+    if not path.name.endswith(f"_{band}_10m.jp2"):
+        return False
+
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return False
+        with rasterio.open(path) as source:
+            return (
+                source.count == 1
+                and source.width > 0
+                and source.height > 0
+            )
+    except (OSError, ValueError, rasterio.errors.RasterioError):
+        return False
+
+
+def _find_band_file(directory: Path, band: str) -> Path | None:
+    return next(
+        (
+            path
+            for path in directory.glob(f"*_{band}_10m.jp2")
+            if _is_valid_band(path, band)
+        ),
+        None,
+    )
+
+
+def _band_manifest_matches(
+    directory: Path,
+    product_id: str,
+    requested_bands: tuple[str, ...],
+) -> bool:
+    manifest_path = directory / BAND_CACHE_MANIFEST
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+
+    if (
+        not isinstance(manifest, dict)
+        or manifest.get("schema_version") != BAND_CACHE_SCHEMA_VERSION
+        or manifest.get("product_id") != product_id
+        or manifest.get("odata_id") != directory.name
+    ):
+        return False
+
+    assets = manifest.get("bands")
+    if not isinstance(assets, dict):
+        return False
+
+    for band in requested_bands:
+        asset = assets.get(band)
+        if not isinstance(asset, dict):
+            return False
+
+        filename = asset.get("filename")
+        if not isinstance(filename, str) or Path(filename).name != filename:
+            return False
+
+        band_path = directory / filename
+        try:
+            stat = band_path.stat()
+        except OSError:
+            return False
+
+        if (
+            stat.st_size != asset.get("size_bytes")
+            or stat.st_mtime_ns != asset.get("mtime_ns")
+            or not _is_valid_band(band_path, band)
+        ):
+            return False
+
+    return True
+
+
+def _find_cached_product(
+    location_folder: str,
+    product_id: str,
+    requested_bands: tuple[str, ...],
+) -> Path | None:
+    location_dir = DOWNLOAD_ROOT / location_folder
+    if not location_dir.is_dir():
+        return None
+
+    for product_dir in location_dir.iterdir():
+        if (
+            product_dir.is_dir()
+            and _band_manifest_matches(
+                product_dir,
+                product_id,
+                requested_bands,
+            )
+        ):
+            return product_dir
+
+    return None
+
+
+def _write_band_manifest(
+    directory: Path,
+    product_id: str,
+    odata_id: str,
+    requested_bands: tuple[str, ...],
+) -> None:
+    assets = {}
+    for band in requested_bands:
+        band_path = _find_band_file(directory, band)
+        if band_path is None:
+            raise FileNotFoundError(
+                f"A valid {band} asset was not found in {directory}."
+            )
+
+        stat = band_path.stat()
+        assets[band] = {
+            "filename": band_path.name,
+            "size_bytes": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+        }
+
+    manifest = {
+        "schema_version": BAND_CACHE_SCHEMA_VERSION,
+        "product_id": product_id,
+        "odata_id": odata_id,
+        "bands": assets,
+    }
+
+    manifest_path = directory / BAND_CACHE_MANIFEST
+    temporary_path = directory / (
+        f"{BAND_CACHE_MANIFEST}.{uuid4().hex}.tmp"
+    )
+    try:
+        temporary_path.write_text(
+            json.dumps(manifest, sort_keys=True),
+            encoding="utf-8",
+        )
+        temporary_path.replace(manifest_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
 # ============================================================
 # DOWNLOAD HELPER
 # ============================================================
@@ -172,7 +415,7 @@ async def download_file(
     url: str,
     headers: dict,
     destination: Path,
-) -> None:
+) -> int:
     """Stream a file to disk without loading it all into memory."""
 
     destination.parent.mkdir(
@@ -180,28 +423,42 @@ async def download_file(
         exist_ok=True,
     )
 
-    temporary = destination.with_suffix(
-        destination.suffix + ".part"
-    )
+    for attempt in range(MAX_REQUEST_ATTEMPTS):
+        temporary = destination.with_name(
+            f"{destination.name}.{uuid4().hex}.part"
+        )
+        downloaded_bytes = 0
 
-    try:
-        async with client.stream(
-            "GET",
-            url,
-            headers=headers,
-        ) as response:
+        try:
+            async with client.stream(
+                "GET",
+                url,
+                headers=headers,
+            ) as response:
+                response.raise_for_status()
 
-            response.raise_for_status()
+                with temporary.open("wb") as output:
+                    async for chunk in response.aiter_bytes():
+                        output.write(chunk)
+                        downloaded_bytes += len(chunk)
 
-            with temporary.open("wb") as output:
-                async for chunk in response.aiter_bytes():
-                    output.write(chunk)
+            temporary.replace(destination)
+            return downloaded_bytes
+        except (
+            httpx.HTTPStatusError,
+            httpx.TimeoutException,
+            httpx.NetworkError,
+        ) as error:
+            if not await _wait_before_retry(
+                error,
+                attempt,
+                "band_download",
+            ):
+                raise
+        finally:
+            temporary.unlink(missing_ok=True)
 
-        temporary.replace(destination)
-
-    finally:
-        if temporary.exists():
-            temporary.unlink()
+    raise RuntimeError("Copernicus band download exhausted its retries.")
 
 
 # ============================================================
@@ -314,7 +571,26 @@ async def download_product_bands(
 
     location_folder = safe_location_name(location)
 
-    token = await get_access_token()
+    cache_metrics = {
+        "cache_hit": False,
+        "band_count": len(requested_bands),
+    }
+    with timed_stage(
+        "satellite_band_acquisition",
+        "validated_band_cache_lookup",
+        attributes=cache_metrics,
+    ):
+        cached_product_dir = _find_cached_product(
+            location_folder,
+            product_id,
+            requested_bands,
+        )
+        if cached_product_dir is not None:
+            cache_metrics["cache_hit"] = True
+            return cached_product_dir
+
+    with timed_stage("satellite_band_acquisition", "cdse_authentication"):
+        token = await get_access_token()
 
     headers = {
         "Authorization": f"Bearer {token}"
@@ -330,29 +606,33 @@ async def download_product_bands(
         follow_redirects=True,
     ) as client:
 
-        # Resolve the catalogue identifier to its OData UUID.
-        odata_id = await resolve_product_uuid(
-            client,
-            product_id,
-            headers,
-        )
+        with timed_stage(
+            "satellite_band_acquisition",
+            "product_resolution_and_metadata",
+        ):
+            # Resolve the catalogue identifier to its OData UUID.
+            odata_id = await resolve_product_uuid(
+                client,
+                product_id,
+                headers,
+            )
 
-        # Read the actual product name.
-        product_url = (
-            f"{ODATA_ROOT}/Products"
-            f"({odata_id})"
-        )
+            # Read the actual product name.
+            product_url = (
+                f"{ODATA_ROOT}/Products"
+                f"({odata_id})"
+            )
 
-        product = await get_json(
-            client,
-            product_url,
-            headers,
-        )
+            product = await get_json(
+                client,
+                product_url,
+                headers,
+            )
 
-        product_name = product.get(
-            "Name",
-            odata_id,
-        )
+            product_name = product.get(
+                "Name",
+                odata_id,
+            )
 
         output_dir = (
             DOWNLOAD_ROOT
@@ -366,20 +646,34 @@ async def download_product_bands(
         )
 
         # Return immediately if all requested bands are already downloaded.
-        existing_bands = list(output_dir.glob("*.jp2"))
-
-        all_bands_cached = all(
-           any(
-             band_file.name.endswith(f"_{band}_10m.jp2")
-             and band_file.stat().st_size > 0
-             for band_file in existing_bands
-           )
-           for band in requested_bands
-        )
+        cache_metrics = {
+            "cache_hit": False,
+            "band_count": len(requested_bands),
+        }
+        with timed_stage(
+            "satellite_band_acquisition",
+            "cached_band_check",
+            attributes=cache_metrics,
+        ):
+            cached_bands = {
+                band: _find_band_file(output_dir, band)
+                for band in requested_bands
+            }
+            all_bands_cached = all(cached_bands.values())
+            cache_metrics["cache_hit"] = all_bands_cached
+            cache_metrics["validated_band_count"] = sum(
+                path is not None for path in cached_bands.values()
+            )
 
         if all_bands_cached:
-          print("All requested satellite bands are already cached.")
-          return output_dir
+            print("All requested satellite bands are already cached.")
+            _write_band_manifest(
+                output_dir,
+                product_id,
+                odata_id,
+                requested_bands,
+            )
+            return output_dir
         
         print(f"Location: {location}")
         print(f"Product: {product_name}")
@@ -532,10 +826,7 @@ async def download_product_bands(
                 output_dir / filename
             )
 
-            if (
-                destination.exists()
-                and destination.stat().st_size > 0
-            ):
+            if _is_valid_band(destination, band):
                 print(
                     f"Already downloaded: {filename}"
                 )
@@ -576,12 +867,21 @@ async def download_product_bands(
             print(f"Download URL: {file_url}")
             print(f"Downloading {band}: {filename}")
 
-            await download_file(
-                client,
-                file_url,
-                headers,
-                destination,
-            )
+            download_metrics = {
+                "band": band,
+                "cache_hit": False,
+            }
+            with timed_stage(
+                "satellite_band_acquisition",
+                f"band_download_{band}",
+                attributes=download_metrics,
+            ):
+                download_metrics["download_bytes"] = await download_file(
+                    client,
+                    file_url,
+                    headers,
+                    destination,
+                )
 
             print(f"Saved: {destination}")
 
@@ -590,6 +890,13 @@ async def download_product_bands(
         print(
             f"\nDownloaded or verified "
             f"{len(downloaded)} band(s)."
+        )
+
+        _write_band_manifest(
+            output_dir,
+            product_id,
+            odata_id,
+            requested_bands,
         )
 
         return output_dir
@@ -652,6 +959,7 @@ def main():
         ValueError,
         FileNotFoundError,
         KeyError,
+        RuntimeError,
     ) as error:
         raise SystemExit(
             f"Download failed: {error}"

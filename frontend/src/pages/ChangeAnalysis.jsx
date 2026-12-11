@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-
-const API_BASE = "http://127.0.0.1:8000";
+import { apiUrl } from "../api";
 
 const CLASSES = [
   { key: "vegetation", label: "Vegetation", color: "#239b56" },
@@ -93,7 +92,7 @@ export default function ChangeAnalysis() {
       });
 
       const response = await fetch(
-        `${API_BASE}/api/v1/locations/change-detection?${params.toString()}`,
+        `${apiUrl("/api/v1/locations/change-detection")}?${params.toString()}`,
         { method: "POST" }
       );
 
@@ -560,7 +559,7 @@ export default function ChangeAnalysis() {
               >
                 {maps.map((map) => {
                   const mapUrl =
-                    `${API_BASE}/api/v1/locations/change-detection/maps/` +
+                    `${apiUrl("/api/v1/locations/change-detection/maps/")}` +
                     `${map.type}?location=${encodeURIComponent(comparisonLocation)}`;
 
                   return (

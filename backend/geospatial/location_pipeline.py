@@ -1,9 +1,13 @@
 import asyncio
+import json
+import logging
 import re
 import subprocess
 import shutil
 import sys
 from pathlib import Path
+from time import perf_counter
+from uuid import uuid4
 import numpy as np
 import rasterio
 import matplotlib
@@ -17,8 +21,12 @@ from rasterio.warp import reproject, Resampling
 from backend.geospatial.satellite_catalog import search_sentinel2
 from backend.cdse_download import download_product_bands
 from backend.ml.predict_landcover import main as predict_landcover
+from backend.timing import timed_stage
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+CROP_CACHE_SCHEMA_VERSION = 1
+_ANALYSIS_LOCKS: dict[str, asyncio.Lock] = {}
+logger = logging.getLogger(__name__)
 
 
 def safe_location_name(name: str) -> str:
@@ -33,7 +41,141 @@ def safe_location_name(name: str) -> str:
     return cleaned[:80]
 
 
+def _source_band_signatures(product_dir: Path) -> dict | None:
+    signatures = {}
+    for band in ("B02", "B03", "B04", "B08"):
+        band_path = next(
+            product_dir.glob(f"*_{band}_10m.jp2"),
+            None,
+        )
+        if band_path is None or not band_path.is_file():
+            return None
+
+        try:
+            stat = band_path.stat()
+        except OSError:
+            return None
+
+        if stat.st_size == 0:
+            return None
+
+        signatures[band] = {
+            "filename": band_path.name,
+            "size_bytes": stat.st_size,
+            "mtime_ns": stat.st_mtime_ns,
+        }
+
+    return signatures
+
+
+def _crop_cache_matches(
+    image_path: Path,
+    product_dir: Path,
+    location: str,
+    latitude: float,
+    longitude: float,
+    radius_km: float,
+) -> bool:
+    manifest_path = image_path.with_suffix(".cache.json")
+
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+
+    if not isinstance(manifest, dict):
+        return False
+
+    if (
+        manifest.get("schema_version") != CROP_CACHE_SCHEMA_VERSION
+        or manifest.get("location") != location
+        or manifest.get("product_id") != product_dir.name
+        or manifest.get("latitude") != latitude
+        or manifest.get("longitude") != longitude
+        or manifest.get("radius_km") != radius_km
+        or manifest.get("source_bands")
+        != _source_band_signatures(product_dir)
+    ):
+        return False
+
+    try:
+        if image_path.stat().st_size == 0:
+            return False
+        with rasterio.open(image_path) as source:
+            return (
+                source.count == 4
+                and source.width > 0
+                and source.height > 0
+            )
+    except (OSError, ValueError, rasterio.errors.RasterioError):
+        return False
+
+
+def _write_crop_cache_manifest(
+    image_path: Path,
+    product_dir: Path,
+    location: str,
+    latitude: float,
+    longitude: float,
+    radius_km: float,
+) -> None:
+    source_bands = _source_band_signatures(product_dir)
+    if source_bands is None:
+        raise FileNotFoundError(
+            f"Required source bands are missing from {product_dir}."
+        )
+
+    manifest = {
+        "schema_version": CROP_CACHE_SCHEMA_VERSION,
+        "location": location,
+        "product_id": product_dir.name,
+        "latitude": latitude,
+        "longitude": longitude,
+        "radius_km": radius_km,
+        "source_bands": source_bands,
+    }
+
+    manifest_path = image_path.with_suffix(".cache.json")
+    temporary_path = manifest_path.with_name(
+        f"{manifest_path.name}.{uuid4().hex}.tmp"
+    )
+    try:
+        temporary_path.write_text(
+            json.dumps(manifest, sort_keys=True),
+            encoding="utf-8",
+        )
+        temporary_path.replace(manifest_path)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
 async def analyse_location(
+    location: str,
+    latitude: float,
+    longitude: float,
+    radius_km: float = 2.0,
+    max_cloud_cover: float = 20.0,
+    start_date: str | None = None,
+    end_date: str | None = None,
+):
+    location_key = safe_location_name(location)
+    lock = _ANALYSIS_LOCKS.setdefault(
+        location_key,
+        asyncio.Lock(),
+    )
+    async with lock:
+        return await _analyse_location_unlocked(
+            location=location_key,
+            latitude=latitude,
+            longitude=longitude,
+            radius_km=radius_km,
+            max_cloud_cover=max_cloud_cover,
+            start_date=start_date,
+            end_date=end_date,
+        )
+
+
+async def _analyse_location_unlocked(
     location: str,
     latitude: float,
     longitude: float,
@@ -49,17 +191,24 @@ async def analyse_location(
     """
 
     location = safe_location_name(location)
+    analysis_started = perf_counter()
+    timings = {}
 
     # 1. Search for satellite imagery.
-    catalogue = await search_sentinel2(
-     latitude=latitude,
-     longitude=longitude,
-     radius_km=radius_km,
-     start_date=start_date,
-     end_date=end_date,
-     max_cloud_cover=max_cloud_cover,
-     limit=5,
-    )
+    with timed_stage(
+        "location_analysis",
+        "sentinel_catalogue_search",
+        timings,
+    ):
+        catalogue = await search_sentinel2(
+         latitude=latitude,
+         longitude=longitude,
+         radius_km=radius_km,
+         start_date=start_date,
+         end_date=end_date,
+         max_cloud_cover=max_cloud_cover,
+         limit=5,
+        )
 
     products = catalogue.get("results", [])
 
@@ -79,11 +228,16 @@ async def analyse_location(
         )
 
     # 3. Download the four required satellite bands.
-    product_dir = await download_product_bands(
-        product_id=product_id,
-        location=location,
-        bands=("B02", "B03", "B04", "B08"),
-    )
+    with timed_stage(
+        "location_analysis",
+        "satellite_band_acquisition",
+        timings,
+    ):
+        product_dir = await download_product_bands(
+            product_id=product_id,
+            location=location,
+            bands=("B02", "B03", "B04", "B08"),
+        )
 
     # 4. Crop the image around the requested coordinates.
     # Use the existing cropping module as a subprocess so its
@@ -119,18 +273,53 @@ async def analyse_location(
 
     image_path = processed_dir / f"{location.lower()}_4band_10m.tif"
     crop_log = "Using cached cropped image."
-    if image_path.exists() and image_path.stat().st_size > 0:
-      print(f"Using cached cropped image: {image_path}")
-    else:
-      crop_result = await asyncio.to_thread(
-        subprocess.run,
-        crop_command,
-        cwd=PROJECT_ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-      )
-      crop_log = crop_result.stdout
+    crop_metrics = {"cache_hit": False}
+    with timed_stage(
+        "location_analysis",
+        "crop_satellite_image",
+        timings,
+        crop_metrics,
+    ):
+        if _crop_cache_matches(
+            image_path,
+            product_dir,
+            location,
+            latitude,
+            longitude,
+            radius_km,
+        ):
+            crop_metrics["cache_hit"] = True
+            print(f"Using validated cached cropped image: {image_path}")
+        else:
+            crop_result = await asyncio.to_thread(
+                subprocess.run,
+                crop_command,
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            crop_log = crop_result.stdout
+
+            if not image_path.exists():
+                raise FileNotFoundError(
+                    f"Cropped image was not created: {image_path}"
+                )
+
+            try:
+                _write_crop_cache_manifest(
+                    image_path,
+                    product_dir,
+                    location,
+                    latitude,
+                    longitude,
+                    radius_km,
+                )
+            except OSError as error:
+                logger.warning(
+                    "Could not save crop cache manifest: %s",
+                    type(error).__name__,
+                )
 
     if not image_path.exists():
         raise FileNotFoundError(
@@ -138,27 +327,33 @@ async def analyse_location(
         )
 
     # 5. Calculate NDVI.
-    ndvi_result = await asyncio.to_thread(
-        subprocess.run,
-        [
-            sys.executable,
-            "-m",
-            "backend.geospatial.calculate_location_ndvi",
-            "--input",
-            str(image_path),
-        ],
-        cwd=PROJECT_ROOT,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
+    with timed_stage("location_analysis", "ndvi_processing", timings):
+        ndvi_result = await asyncio.to_thread(
+            subprocess.run,
+            [
+                sys.executable,
+                "-m",
+                "backend.geospatial.calculate_location_ndvi",
+                "--input",
+                str(image_path),
+            ],
+            cwd=PROJECT_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
 
     # 6. Predict land cover.
-    await asyncio.to_thread(
-     predict_landcover,
-     input_path=str(image_path),
-     output_dir=str(processed_dir),
-    )
+    with timed_stage("location_analysis", "unet_prediction", timings):
+        prediction_timings = await asyncio.to_thread(
+         predict_landcover,
+         input_path=str(image_path),
+         output_dir=str(processed_dir),
+        )
+        timings.update({
+            f"unet_{stage}": elapsed
+            for stage, elapsed in prediction_timings.items()
+        })
 
     prediction_log = "Land-cover prediction completed."
 
@@ -176,30 +371,6 @@ async def analyse_location(
             f"Land-cover raster was not created: {landcover_path}"
         )
 
-    with rasterio.open(ndvi_path) as src:
-        ndvi_values = src.read(1).astype(np.float32)
-        ndvi_nodata = src.nodata
-
-    valid_ndvi = np.isfinite(ndvi_values)
-
-    if ndvi_nodata is not None:
-        valid_ndvi &= ndvi_values != ndvi_nodata
-
-    ndvi_values = ndvi_values[valid_ndvi]
-
-    if ndvi_values.size == 0:
-        raise ValueError("No valid NDVI pixels were found.")
-
-    ndvi_stats = {
-        "mean": round(float(ndvi_values.mean()), 4),
-        "minimum": round(float(ndvi_values.min()), 4),
-        "maximum": round(float(ndvi_values.max()), 4),
-        "pixels_above_0_30_percentage": round(
-            float(np.mean(ndvi_values >= 0.30) * 100),
-            2,
-        ),
-    }
-
     class_definitions = {
         1: ("vegetation", "Vegetation"),
         2: ("built_up", "Built-up"),
@@ -207,32 +378,64 @@ async def analyse_location(
         4: ("bare_land", "Bare land"),
     }
 
-    with rasterio.open(landcover_path) as src:
-        prediction = src.read(1)
+    with timed_stage("location_analysis", "statistics_and_outputs", timings):
+        with rasterio.open(ndvi_path) as src:
+            ndvi_values = src.read(1).astype(np.float32)
+            ndvi_nodata = src.nodata
 
-    valid_prediction = np.isin(
-        prediction,
-        list(class_definitions.keys()),
-    )
+        valid_ndvi = np.isfinite(ndvi_values)
 
-    total_valid_pixels = int(valid_prediction.sum())
+        if ndvi_nodata is not None:
+            valid_ndvi &= ndvi_values != ndvi_nodata
 
-    if total_valid_pixels == 0:
-        raise ValueError("No valid land-cover predictions were found.")
+        ndvi_values = ndvi_values[valid_ndvi]
 
-    land_cover = {}
+        if ndvi_values.size == 0:
+            raise ValueError("No valid NDVI pixels were found.")
 
-    for class_id, (key, label) in class_definitions.items():
-        pixel_count = int(np.count_nonzero(prediction == class_id))
-
-        land_cover[key] = {
-            "label": label,
-            "pixels": pixel_count,
-            "percentage": round(
-                pixel_count / total_valid_pixels * 100,
+        ndvi_stats = {
+            "mean": round(float(ndvi_values.mean()), 4),
+            "minimum": round(float(ndvi_values.min()), 4),
+            "maximum": round(float(ndvi_values.max()), 4),
+            "pixels_above_0_30_percentage": round(
+                float(np.mean(ndvi_values >= 0.30) * 100),
                 2,
             ),
         }
+
+        with rasterio.open(landcover_path) as src:
+            prediction = src.read(1)
+
+        valid_prediction = np.isin(
+            prediction,
+            list(class_definitions.keys()),
+        )
+
+        total_valid_pixels = int(valid_prediction.sum())
+
+        if total_valid_pixels == 0:
+            raise ValueError("No valid land-cover predictions were found.")
+
+        land_cover = {}
+
+        for class_id, (key, label) in class_definitions.items():
+            pixel_count = int(np.count_nonzero(prediction == class_id))
+
+            land_cover[key] = {
+                "label": label,
+                "pixels": pixel_count,
+                "percentage": round(
+                    pixel_count / total_valid_pixels * 100,
+                    2,
+                ),
+            }
+
+    timings["total"] = round(perf_counter() - analysis_started, 3)
+    logger.info(
+        "stage_timing operation=location_analysis stage=total "
+        "elapsed_seconds=%.3f outcome=success",
+        timings["total"],
+    )
 
     # 8. Return the metadata, statistics, and output paths.
     return {
@@ -251,6 +454,7 @@ async def analyse_location(
         ),
         "status": "preliminary",
         "independently_validated": False,
+        "timings_seconds": timings,
         "ndvi": ndvi_stats,
         "total_valid_pixels": total_valid_pixels,
         "land_cover": land_cover,

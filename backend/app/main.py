@@ -1,4 +1,10 @@
 from pathlib import Path
+from contextlib import contextmanager
+from datetime import date
+import logging
+import os
+import threading
+from urllib.parse import urlsplit
 
 import httpx
 import numpy as np
@@ -7,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from backend.geospatial.accessibility import analyse_green_accessibility
+from backend.geospatial.park_data import OverpassUnavailableError
 
 from backend.geospatial.satellite_catalog import search_sentinel2
 from backend.geospatial.location_pipeline import (
@@ -20,8 +27,79 @@ from backend.geospatial.flood_susceptibility import (
 )
 
 from fastapi.responses import FileResponse
+from dotenv import load_dotenv
+from backend.timing import timed_stage
+
+logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+load_dotenv(PROJECT_ROOT / ".env")
+_SATELLITE_ANALYSIS_LOCK = threading.Lock()
+ANALYSIS_RETRY_AFTER_SECONDS = 30
+
+DEFAULT_CORS_ORIGINS = (
+    "http://localhost:5173",
+    "http://localhost:5174",
+    "http://127.0.0.1:5173",
+    "http://127.0.0.1:5174",
+)
+
+
+def get_cors_origins() -> list[str]:
+    configured_origins = os.getenv("URBANGREEN_CORS_ORIGINS", "").strip()
+    if not configured_origins:
+        return list(DEFAULT_CORS_ORIGINS)
+
+    origins = []
+    for configured_origin in configured_origins.split(","):
+        origin = configured_origin.strip().rstrip("/")
+        if not origin:
+            continue
+
+        parsed_origin = urlsplit(origin)
+        if (
+            "*" in origin
+            or parsed_origin.scheme not in {"http", "https"}
+            or not parsed_origin.netloc
+            or parsed_origin.path
+            or parsed_origin.query
+            or parsed_origin.fragment
+            or parsed_origin.username
+            or parsed_origin.password
+        ):
+            raise RuntimeError(
+                "URBANGREEN_CORS_ORIGINS must contain comma-separated "
+                "exact HTTP(S) origins without paths or wildcards."
+            )
+        origins.append(origin)
+
+    if not origins:
+        raise RuntimeError(
+            "URBANGREEN_CORS_ORIGINS must contain at least one origin."
+        )
+
+    return list(dict.fromkeys(origins))
+
+
+@contextmanager
+def satellite_analysis_slot():
+    """Limit this worker to one expensive satellite analysis at a time."""
+    if not _SATELLITE_ANALYSIS_LOCK.acquire(blocking=False):
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                "Another satellite analysis is already running. "
+                "Please retry shortly."
+            ),
+            headers={"Retry-After": str(ANALYSIS_RETRY_AFTER_SECONDS)},
+        )
+
+    try:
+        yield
+    finally:
+        _SATELLITE_ANALYSIS_LOCK.release()
+
+
 FLOOD_LANDCOVER_FILE = (
     PROJECT_ROOT
     / "data"
@@ -91,6 +169,14 @@ app = FastAPI(
     version="0.3.0",
 )
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=get_cors_origins(),
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 URBAN_HEAT_DIR = (
     PROJECT_ROOT
     / "data"
@@ -105,27 +191,39 @@ app.mount(
     name="urban_heat"
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:5175",
-        "http://127.0.0.1:5175",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 @app.get("/api/v1/urban-heat")
 def get_urban_heat(
-    city_name: str = Query(...),
-    latitude: float = Query(...),
-    longitude: float = Query(...),
-    start_date: str = Query("2025-01-01"),
-    end_date: str = Query("2025-03-31"),
-    max_cloud_cover: int = Query(30)
+    city_name: str = Query(..., min_length=2, max_length=100),
+    latitude: float = Query(..., ge=-90, le=90),
+    longitude: float = Query(..., ge=-180, le=180),
+    start_date: date = Query(date(2025, 1, 1)),
+    end_date: date = Query(date(2025, 3, 31)),
+    max_cloud_cover: int = Query(30, ge=0, le=100),
+):
+    if start_date > end_date:
+        raise HTTPException(
+            status_code=400,
+            detail="Start date must not be after end date.",
+        )
+
+    with satellite_analysis_slot():
+        return _get_urban_heat_result(
+            city_name=city_name,
+            latitude=latitude,
+            longitude=longitude,
+            start_date=start_date.isoformat(),
+            end_date=end_date.isoformat(),
+            max_cloud_cover=max_cloud_cover,
+        )
+
+
+def _get_urban_heat_result(
+    city_name: str,
+    latitude: float,
+    longitude: float,
+    start_date: str,
+    end_date: str,
+    max_cloud_cover: int,
 ):
     try:
         result = analyse_urban_heat(
@@ -143,9 +241,13 @@ def get_urban_heat(
 
         urban_heat_dir = URBAN_HEAT_DIR.resolve()
 
-        map_relative_path = temperature_map_path.relative_to(
-          urban_heat_dir
-        )
+        try:
+            map_relative_path = temperature_map_path.relative_to(
+                urban_heat_dir
+            )
+        except ValueError as error:
+            logger.error("Urban heat output path is outside its data directory.")
+            raise RuntimeError("Invalid urban heat output path.") from error
 
         result["temperature_map_url"] = (
             "/static/urban_heat/"
@@ -160,11 +262,15 @@ def get_urban_heat(
             detail=str(e)
         )
 
-    except Exception as e:
+    except Exception as error:
+        logger.error(
+            "Urban heat analysis failed; error_type=%s",
+            type(error).__name__,
+        )
         raise HTTPException(
             status_code=500,
-            detail=str(e)
-        )
+            detail="Urban heat analysis failed.",
+        ) from error
 
 @app.get("/")
 def home():
@@ -366,38 +472,48 @@ async def analyse_location_endpoint(
     This operation may take several minutes.
     """
 
-    try:
-        return await analyse_location(
-            location=location,
-            latitude=latitude,
-            longitude=longitude,
-            radius_km=radius_km,
-            max_cloud_cover=max_cloud_cover,
-        )
+    with satellite_analysis_slot():
+        try:
+            with timed_stage("location_analysis", "api_request"):
+                return await analyse_location(
+                    location=location,
+                    latitude=latitude,
+                    longitude=longitude,
+                    radius_km=radius_km,
+                    max_cloud_cover=max_cloud_cover,
+                )
 
-    except ValueError as error:
-        raise HTTPException(
-            status_code=400,
-            detail=str(error),
-        ) from error
+        except ValueError as error:
+            raise HTTPException(
+                status_code=400,
+                detail=str(error),
+            ) from error
 
-    except FileNotFoundError as error:
-        raise HTTPException(
-            status_code=404,
-            detail=str(error),
-        ) from error
+        except FileNotFoundError as error:
+            raise HTTPException(
+                status_code=404,
+                detail="Required analysis input or output is unavailable.",
+            ) from error
 
-    except httpx.HTTPError as error:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Satellite data request failed: {error}",
-        ) from error
+        except httpx.HTTPError as error:
+            logger.warning(
+                "Satellite data request failed; error_type=%s",
+                type(error).__name__,
+            )
+            raise HTTPException(
+                status_code=502,
+                detail="Satellite data request failed.",
+            ) from error
 
-    except Exception as error:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Location analysis failed: {error}",
-        ) from error
+        except Exception as error:
+            logger.error(
+                "Location analysis failed; error_type=%s",
+                type(error).__name__,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Location analysis failed.",
+            ) from error
 
 def get_location_output(location: str, filename: str) -> Path:
     """Find a generated output for a location."""
@@ -416,14 +532,20 @@ def get_location_output(location: str, filename: str) -> Path:
             detail="A valid location name is required.",
         )
 
-    base_dir = (
+    locations_dir = (
         PROJECT_ROOT
         / "data"
         / "satellite"
         / "processed"
         / "locations"
-        / location
-    )
+    ).resolve()
+    base_dir = (locations_dir / location).resolve()
+
+    if not base_dir.is_relative_to(locations_dir):
+        raise HTTPException(
+            status_code=400,
+            detail="A valid location name is required.",
+        )
 
     if not base_dir.exists():
         raise HTTPException(
@@ -439,9 +561,16 @@ def get_location_output(location: str, filename: str) -> Path:
     )
 
     for product_dir in product_dirs:
-        candidate = product_dir / filename
+        resolved_product_dir = product_dir.resolve()
+        if not resolved_product_dir.is_relative_to(base_dir):
+            continue
 
-        if candidate.is_file():
+        candidate = (resolved_product_dir / filename).resolve()
+
+        if (
+            candidate.is_relative_to(resolved_product_dir)
+            and candidate.is_file()
+        ):
             return candidate
 
     raise HTTPException(
@@ -456,7 +585,7 @@ def location_ndvi_map(
 ):
     path = get_location_output(
         location,
-        f"{location.lower()}_ndvi.png",
+        f"{safe_location_name(location).lower()}_ndvi.png",
     )
 
     return FileResponse(path, media_type="image/png")
@@ -497,9 +626,13 @@ async def satellite_search(
         ) from error
 
     except httpx.HTTPError as error:
+        logger.warning(
+            "Satellite catalogue request failed; error_type=%s",
+            type(error).__name__,
+        )
         raise HTTPException(
             status_code=502,
-            detail=f"Satellite catalogue request failed: {error}",
+            detail="Satellite catalogue request failed.",
         ) from error
 
 @app.get("/api/v1/geocode")
@@ -524,13 +657,14 @@ async def geocode_city(
 
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
-            response = await client.get(
-                url,
-                params=params,
-                headers=headers,
-            )
-            response.raise_for_status()
-            results = response.json()
+            with timed_stage("explore_area", "geocoding_request"):
+                response = await client.get(
+                    url,
+                    params=params,
+                    headers=headers,
+                )
+                response.raise_for_status()
+                results = response.json()
 
     except httpx.HTTPError as error:
         raise HTTPException(
@@ -560,39 +694,46 @@ async def historical_change_detection_endpoint(
     latitude: float = Query(..., ge=-90, le=90),
     longitude: float = Query(..., ge=-180, le=180),
 
-    older_start_date: str = Query("2023-01-01"),
-    older_end_date: str = Query("2023-03-31"),
+    older_start_date: date = Query(date(2023, 1, 1)),
+    older_end_date: date = Query(date(2023, 3, 31)),
 
-    newer_start_date: str = Query("2026-01-01"),
-    newer_end_date: str = Query("2026-03-31"),
+    newer_start_date: date = Query(date(2026, 1, 1)),
+    newer_end_date: date = Query(date(2026, 3, 31)),
 
     radius_km: float = Query(2.0, gt=0, le=10),
     max_cloud_cover: float = Query(20.0, ge=0, le=100),
 ):
-    try:
-        return await compare_historical_landcover(
-            location=location,
-            latitude=latitude,
-            longitude=longitude,
-            older_start_date=older_start_date,
-            older_end_date=older_end_date,
-            newer_start_date=newer_start_date,
-            newer_end_date=newer_end_date,
-            radius_km=radius_km,
-            max_cloud_cover=max_cloud_cover,
-        )
-
-    except ValueError as error:
+    if older_start_date > older_end_date or newer_start_date > newer_end_date:
         raise HTTPException(
             status_code=400,
-            detail=str(error),
-        ) from error
+            detail="Each start date must not be after its end date.",
+        )
 
-    except FileNotFoundError as error:
-        raise HTTPException(
-            status_code=404,
-            detail=str(error),
-        ) from error
+    with satellite_analysis_slot():
+        try:
+            return await compare_historical_landcover(
+                location=location,
+                latitude=latitude,
+                longitude=longitude,
+                older_start_date=older_start_date.isoformat(),
+                older_end_date=older_end_date.isoformat(),
+                newer_start_date=newer_start_date.isoformat(),
+                newer_end_date=newer_end_date.isoformat(),
+                radius_km=radius_km,
+                max_cloud_cover=max_cloud_cover,
+            )
+
+        except ValueError as error:
+            raise HTTPException(
+                status_code=400,
+                detail=str(error),
+            ) from error
+
+        except FileNotFoundError as error:
+            raise HTTPException(
+                status_code=404,
+                detail="Required historical analysis input or output is unavailable.",
+            ) from error
 
 @app.get("/api/v1/locations/change-detection/maps/{map_type}")
 def get_change_detection_map(
@@ -637,23 +778,48 @@ def get_change_detection_map(
 
 @app.get("/api/v1/green-accessibility")
 def get_green_accessibility(
-    city_name: str = Query(...),
-    latitude: float = Query(...),
-    longitude: float = Query(...),
-    distance: int = Query(3000)
+    city_name: str = Query(..., min_length=2, max_length=100),
+    latitude: float = Query(..., ge=-90, le=90),
+    longitude: float = Query(..., ge=-180, le=180),
+    distance: int = Query(3000, ge=100, le=10000),
 ):
     try:
-        result = analyse_green_accessibility(
-            latitude=latitude,
-            longitude=longitude,
-            distance=distance
-        )
+        total_timings = {}
+        with timed_stage(
+            "explore_area",
+            "green_accessibility_total",
+            total_timings,
+        ):
+            result = analyse_green_accessibility(
+                latitude=latitude,
+                longitude=longitude,
+                distance=distance
+            )
 
+        result["timings_seconds"]["total"] = total_timings[
+            "green_accessibility_total"
+        ]
         return {
             "city": city_name,
             "statistics": result["statistics"],
+            "timings_seconds": result["timings_seconds"],
+            "data_sources": result.get("data_sources"),
             "message": "Green-space accessibility analysis completed successfully."
         }
+
+    except OverpassUnavailableError as error:
+        logger.warning(
+            "Green-space accessibility unavailable; error_type=%s",
+            type(error).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Green-space accessibility is temporarily unavailable. "
+                "Satellite, NDVI, and land-cover results are unaffected; "
+                "please retry accessibility analysis."
+            ),
+        ) from error
 
     except ValueError as e:
         raise HTTPException(
@@ -661,11 +827,15 @@ def get_green_accessibility(
             detail=str(e)
         )
 
-    except Exception as e:
+    except Exception as error:
+        logger.error(
+            "Green-space accessibility failed; error_type=%s",
+            type(error).__name__,
+        )
         raise HTTPException(
             status_code=500,
-            detail=str(e)
-        )
+            detail="Green-space accessibility analysis failed.",
+        ) from error
 
 @app.get("/api/v1/flood-susceptibility")
 def get_flood_susceptibility():
@@ -702,10 +872,14 @@ def get_flood_susceptibility():
         }
 
     except Exception as error:
+        logger.error(
+            "Flood susceptibility analysis failed; error_type=%s",
+            type(error).__name__,
+        )
         raise HTTPException(
             status_code=500,
-            detail=str(error)
-        )
+            detail="Flood susceptibility analysis failed.",
+        ) from error
 
 
 @app.get("/api/v1/flood-susceptibility/map")

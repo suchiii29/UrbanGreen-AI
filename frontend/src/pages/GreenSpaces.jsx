@@ -1,6 +1,39 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { apiUrl } from "../api";
+const ACCESSIBILITY_UNAVAILABLE_MESSAGE =
+  "Green-space accessibility is temporarily unavailable. This does not affect the separate satellite, NDVI, or land-cover analysis. You can retry accessibility.";
+const NO_GREEN_SPACES_MESSAGE =
+  "No green spaces were found in this study area.";
 
-const API_BASE = "http://127.0.0.1:8000";
+function formatDataSource(source) {
+  if (!source) return "Data source freshness unavailable.";
+
+  const timestamp =
+    source.cache_state === "application_memory"
+      ? source.cached_at
+      : source.retrieved_at;
+  const formattedTimestamp = timestamp
+    ? new Date(timestamp).toLocaleString()
+    : "timestamp unavailable";
+  const stateLabels = {
+    application_memory: "served from the application cache",
+    http_cache: "served from the OSMnx cache",
+    mixed: "served from live and cached Overpass data",
+    live: "retrieved live from Overpass",
+    unknown: "cache status unknown",
+  };
+  const stateLabel =
+    stateLabels[source.cache_state] || "source status unavailable";
+  const timestampLabel =
+    source.cache_state === "application_memory"
+      ? "cached"
+      : "retrieved";
+  const dataTimestamp = source.data_timestamp
+    ? ` OSM data as of ${source.data_timestamp}.`
+    : "";
+
+  return `${source.provider || "OpenStreetMap"}: ${stateLabel} (${timestampLabel}: ${formattedTimestamp}).${dataTimestamp}`;
+}
 
 export default function GreenSpaces({
   initialCity,
@@ -12,12 +45,67 @@ export default function GreenSpaces({
   const autoAnalysisStarted = useRef(false);
   const [analysis, setAnalysis] = useState(null);
   const [accessibility, setAccessibility] = useState(null);
+  const [accessibilityRequestParams, setAccessibilityRequestParams] =
+    useState(null);
 
   const [error, setError] = useState("");
   const [accessibilityError, setAccessibilityError] = useState("");
   const [status, setStatus] = useState("");
   const [loading, setLoading] = useState(false);
   const [accessibilityLoading, setAccessibilityLoading] = useState(false);
+
+  const requestAccessibility = useCallback(async (request) => {
+    setAccessibilityLoading(true);
+    setAccessibilityError("");
+
+    const params = new URLSearchParams({
+      city_name: request.cityName,
+      latitude: request.latitude,
+      longitude: request.longitude,
+      distance: request.distance,
+    });
+
+    try {
+      const response = await fetch(
+        `${apiUrl("/api/v1/green-accessibility")}?${params.toString()}`
+      );
+      const data = await response.json().catch(() => null);
+
+      if (!response.ok) {
+        setAccessibilityError(
+          response.status === 400 &&
+            data?.detail === NO_GREEN_SPACES_MESSAGE
+            ? NO_GREEN_SPACES_MESSAGE
+            : ACCESSIBILITY_UNAVAILABLE_MESSAGE
+        );
+        return false;
+      }
+
+      if (!data || typeof data !== "object" || !data.statistics) {
+        setAccessibilityError(ACCESSIBILITY_UNAVAILABLE_MESSAGE);
+        return false;
+      }
+
+      setAccessibility(data);
+      return true;
+    } catch {
+      setAccessibilityError(ACCESSIBILITY_UNAVAILABLE_MESSAGE);
+      return false;
+    } finally {
+      setAccessibilityLoading(false);
+    }
+  }, []);
+
+  const retryAccessibility = useCallback(async () => {
+    if (!accessibilityRequestParams) return;
+
+    const succeeded = await requestAccessibility(accessibilityRequestParams);
+    setStatus(
+      succeeded
+        ? "Analysis completed successfully."
+        : "Satellite analysis completed, but accessibility could not be calculated."
+    );
+  }, [accessibilityRequestParams, requestAccessibility]);
 
   const analyseCity = useCallback(async (event, cityToAnalyse = city) => {
     event?.preventDefault();
@@ -35,11 +123,12 @@ export default function GreenSpaces({
     setStatus("Finding the city's coordinates...");
     setAnalysis(null);
     setAccessibility(null);
+    setAccessibilityRequestParams(null);
 
     try {
       // 1. Find city coordinates.
       const geocodeResponse = await fetch(
-        `${API_BASE}/api/v1/geocode?city=${encodeURIComponent(cityName)}`
+        `${apiUrl("/api/v1/geocode")}?city=${encodeURIComponent(cityName)}`
       );
 
       const geocodeData = await geocodeResponse.json();
@@ -51,10 +140,29 @@ export default function GreenSpaces({
       }
 
       setStatus(
-        `Found ${geocodeData.display_name}. Searching for satellite imagery...`
+        `Found ${geocodeData.display_name}. Starting satellite and accessibility analysis...`
       );
 
-      // 2. Run satellite analysis.
+      // Satellite imagery and OSM accessibility use the same coordinates
+      // but are otherwise independent, so start both requests together.
+      const accessibilityParams = {
+        cityName,
+        latitude: geocodeData.latitude,
+        longitude: geocodeData.longitude,
+        distance: 3000,
+      };
+
+      setAccessibilityRequestParams(accessibilityParams);
+      let accessibilityFinished = false;
+      const accessibilityRequest = (async () => {
+        try {
+          return await requestAccessibility(accessibilityParams);
+        } finally {
+          accessibilityFinished = true;
+        }
+      })();
+
+      // Run satellite analysis.
       const params = new URLSearchParams({
         location: cityName,
         latitude: geocodeData.latitude,
@@ -64,11 +172,11 @@ export default function GreenSpaces({
       });
 
       setStatus(
-        "Processing satellite imagery. This may take several minutes..."
+        "Processing satellite imagery while accessibility is calculated..."
       );
 
       const analysisResponse = await fetch(
-        `${API_BASE}/api/v1/locations/analyse?${params.toString()}`,
+        `${apiUrl("/api/v1/locations/analyse")}?${params.toString()}`,
         {
           method: "POST",
         }
@@ -104,43 +212,19 @@ export default function GreenSpaces({
 
       onAnalysisComplete?.();
 
-      // 4. Run green-space accessibility analysis.
-      setAccessibilityLoading(true);
-      setStatus("Calculating green-space accessibility...");
-
-      try {
-        const accessibilityParams = new URLSearchParams({
-          city_name: cityName,
-          latitude: geocodeData.latitude,
-          longitude: geocodeData.longitude,
-          distance: "3000",
-        });
-
-        const accessibilityResponse = await fetch(
-          `${API_BASE}/api/v1/green-accessibility?${accessibilityParams.toString()}`
+      setLoading(false);
+      if (!accessibilityFinished) {
+        setStatus(
+          "Satellite results are ready. Green-space accessibility is still running."
         );
-
-        const accessibilityData = await accessibilityResponse.json();
-
-        if (!accessibilityResponse.ok) {
-          throw new Error(
-            accessibilityData.detail ||
-              "Green accessibility analysis failed."
-          );
-        }
-
-        setAccessibility(accessibilityData);
-
-      } catch (accessibilityErr) {
-        setAccessibilityError(
-          accessibilityErr.message ||
-            "Unable to calculate green accessibility."
-        );
-      } finally {
-        setAccessibilityLoading(false);
       }
 
-      setStatus("Analysis completed successfully.");
+      const accessibilitySucceeded = await accessibilityRequest;
+      setStatus(
+        accessibilitySucceeded
+          ? "Analysis completed successfully."
+          : "Satellite analysis completed, but accessibility could not be calculated."
+      );
 
     } catch (err) {
       setError(
@@ -153,7 +237,7 @@ export default function GreenSpaces({
       setLoading(false);
     }
     
-  }, [city, onAnalysisComplete]);
+  }, [city, onAnalysisComplete, requestAccessibility]);
 useEffect(() => {
   if (!autoAnalyse || autoAnalysisStarted.current) return;
 
@@ -169,13 +253,13 @@ useEffect(() => {
     : "";
 
   const ndviMapUrl = analysis
-    ? `${API_BASE}/api/v1/locations/maps/ndvi?${locationQuery}&v=${encodeURIComponent(
+    ? `${apiUrl("/api/v1/locations/maps/ndvi")}?${locationQuery}&v=${encodeURIComponent(
         analysis.satellite_product
       )}`
     : "";
 
   const landcoverMapUrl = analysis
-    ? `${API_BASE}/api/v1/locations/maps/landcover?${locationQuery}&v=${encodeURIComponent(
+    ? `${apiUrl("/api/v1/locations/maps/landcover")}?${locationQuery}&v=${encodeURIComponent(
         analysis.satellite_product
       )}`
     : "";
@@ -250,7 +334,7 @@ useEffect(() => {
               required
               minLength={2}
               maxLength={100}
-              disabled={loading}
+              disabled={loading || accessibilityLoading}
               style={{
                 flex: "1 1 240px",
                 padding: "12px",
@@ -262,16 +346,21 @@ useEffect(() => {
 
             <button
               type="submit"
-              disabled={loading}
+              disabled={loading || accessibilityLoading}
               style={{
                 padding: "12px 20px",
                 border: "none",
                 borderRadius: "8px",
-                cursor: loading ? "wait" : "pointer",
+                cursor:
+                  loading || accessibilityLoading ? "wait" : "pointer",
                 fontWeight: 600,
               }}
             >
-              {loading ? "Analysing..." : "Analyse Location"}
+              {loading
+                ? "Analysing..."
+                : accessibilityLoading
+                  ? "Calculating accessibility..."
+                  : "Analyse Location"}
             </button>
           </div>
         </form>
@@ -284,7 +373,7 @@ useEffect(() => {
 
         {loading && (
           <p>
-            Please keep this page open while the analysis is running.
+            Please keep this page open while satellite analysis is running.
           </p>
         )}
 
@@ -423,6 +512,16 @@ useEffect(() => {
           <div className="notice error-message" role="alert">
             {accessibilityError}
           </div>
+          {accessibilityRequestParams && (
+            <button
+              type="button"
+              onClick={retryAccessibility}
+              disabled={accessibilityLoading}
+              style={{ marginTop: "12px" }}
+            >
+              {accessibilityLoading ? "Retrying..." : "Retry accessibility"}
+            </button>
+          )}
         </section>
       )}
 
@@ -444,6 +543,13 @@ useEffect(() => {
               3 km accessibility analysis
             </span>
           </section>
+
+          {accessibility.data_sources && (
+            <p className="data-source-note">
+              {formatDataSource(accessibility.data_sources.walking_network)}{" "}
+              {formatDataSource(accessibility.data_sources.green_spaces)}
+            </p>
+          )}
 
           {/* ACCESSIBILITY SUMMARY CARDS */}
 

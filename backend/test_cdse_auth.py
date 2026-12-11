@@ -13,15 +13,14 @@ async def main():
             print("SUCCESS: Copernicus authentication worked.")
             print("An access token was received. Its value is hidden.")
 
-    except httpx.HTTPStatusError as error:
-        print(
-            "Authentication failed. "
-            f"HTTP status: {error.response.status_code}"
-        )
-        print("Check your credentials and account settings.")
+    except RuntimeError as error:
+        print(f"Authentication failed: {error}")
 
-    except (httpx.HTTPError, RuntimeError) as error:
-        print(f"Authentication could not be completed: {error}")
+    except httpx.HTTPError as error:
+        print(
+            "Authentication could not be completed because of a "
+            f"network error ({type(error).__name__})."
+        )
 
 
 if __name__ == "__main__":

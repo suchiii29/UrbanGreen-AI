@@ -69,7 +69,6 @@ function App() {
   return "";
 });
   const [landCoverData, setLandCoverData] = useState(null);
-  const [apiError] = useState("");
   const [activePage, setActivePage] = useState("Overview");
   const [autoAnalyse, setAutoAnalyse] = useState(false);
   const [showNotice, setShowNotice] = useState(true);
@@ -271,20 +270,9 @@ training area are preliminary and require independent validation.
 
           <span className="pending-badge">
             <span className="status-dot" />
-            {apiError
-              ? "API unavailable"
-              : landCoverData
-                ? "Predictions loaded"
-                : "Loading predictions"}
+            {landCoverData ? "Predictions loaded" : "No analysis yet"}
           </span>
         </section>
-
-        {apiError && (
-          <div className="notice error-message" role="alert">
-            <span>ⓘ</span>
-            <p>{apiError}</p>
-          </div>
-        )}
 
         <section className="metrics-grid">
           <article className="metric-card">
@@ -448,10 +436,9 @@ training area are preliminary and require independent validation.
             <span>ⓘ</span>
 
             <p>
-              Four-band U-Net predictions are available for the selected
-location. Results are preliminary and have not been independently
-validated. The model was trained using Yelahanka data, so
-predictions for other cities require further validation.
+              {landCoverData
+                ? "Four-band U-Net predictions are available for the selected location. Results are preliminary and have not been independently validated. The model was trained using Yelahanka data, so predictions for other cities require further validation."
+                : "No saved analysis is available yet. Explore an area to run satellite and land-cover analysis."}
             </p>
 
             <button

@@ -1,6 +1,5 @@
 import { useState } from "react";
-
-const API_BASE = "http://127.0.0.1:8000";
+import { apiUrl } from "../api";
 
 function UrbanHeat() {
   const [city, setCity] = useState("Bengaluru");
@@ -33,7 +32,7 @@ function UrbanHeat() {
       });
 
       const response = await fetch(
-        `${API_BASE}/api/v1/urban-heat?${params}`
+        `${apiUrl("/api/v1/urban-heat")}?${params}`
       );
 
       const data = await response.json();
@@ -54,7 +53,7 @@ function UrbanHeat() {
   };
 
  const temperatureMap = result?.temperature_map_url
-  ? `${API_BASE}${result.temperature_map_url}?t=${mapVersion}`
+   ? `${apiUrl(result.temperature_map_url)}?t=${mapVersion}`
   : null;
 
   return (

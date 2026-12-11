@@ -1,10 +1,8 @@
 import { useEffect, useState } from "react";
+import { apiUrl } from "../api";
 
-const API_URL =
-  "http://127.0.0.1:8000/api/v1/flood-susceptibility";
-
-const MAP_URL =
-  "http://127.0.0.1:8000/api/v1/flood-susceptibility/map";
+const API_URL = apiUrl("/api/v1/flood-susceptibility");
+const MAP_URL = apiUrl("/api/v1/flood-susceptibility/map");
 
 export default function FloodSusceptibility() {
   const [data, setData] = useState(null);
@@ -25,7 +23,12 @@ export default function FloodSusceptibility() {
         });
 
         if (!response.ok) {
-          throw new Error("Unable to load flood susceptibility data.");
+          if (response.status === 404) {
+            throw new Error(
+              "Flood susceptibility is unavailable because the required Yelahanka land-cover or DEM input data is missing."
+            );
+          }
+          throw new Error("Flood susceptibility analysis failed.");
         }
 
         const result = await response.json();
@@ -35,7 +38,9 @@ export default function FloodSusceptibility() {
       } catch (err) {
         if (err.name !== "AbortError") {
           setError(
-            "Unable to connect to the flood analysis API. Please check your backend."
+            err instanceof TypeError
+              ? "Unable to reach the flood analysis API. Please check your backend."
+              : err.message || "Flood susceptibility analysis failed."
           );
         }
       } finally {

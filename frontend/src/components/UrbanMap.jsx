@@ -12,8 +12,7 @@ import {
 
 import L from "leaflet";
 import "leaflet/dist/leaflet.css";
-
-const API_BASE = "http://127.0.0.1:8000";
+import { apiUrl } from "../api";
 
 const urbanIcon = new L.DivIcon({
   className: "urban-map-marker",
@@ -105,7 +104,7 @@ export default function UrbanMap() {
   const location = analysis?.study_area;
 
   const predictionUrl = location
-    ? `${API_BASE}/api/v1/locations/maps/landcover?location=${encodeURIComponent(
+    ? `${apiUrl("/api/v1/locations/maps/landcover")}?location=${encodeURIComponent(
         location
       )}`
     : "/maps/yelahanka-overlay.png";
